@@ -1,0 +1,21 @@
+# Сборка и артефакты
+/target/
+/models/
+/dist/
+/release/
+
+# Пользовательские настройки и данные
+config.json
+**/config.json
+*.wav
+*.part
+*.log
+
+# Внутренние заметки и среда разработки
+HANDOFF.md
+.env
+.env.*
+.vscode/
+.idea/
+*.tmp
+*.bak
