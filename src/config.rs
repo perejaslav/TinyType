@@ -68,10 +68,10 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let dir = app_dir();
         std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Не удалось создать папку {}: {e}", dir.display()))?;
+            .map_err(|e| format!("Не удалось создать папку программы: {e}"))?;
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let path = dir.join("config.json");
         std::fs::write(&path, s)
-            .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+            .map_err(|e| format!("Не удалось сохранить config.json: {e}"))
     }
 }

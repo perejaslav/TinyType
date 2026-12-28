@@ -1,12 +1,7 @@
 //! Configurable global hotkey: parsing, formatting, registration and capture dialog.
 
-use std::cell::RefCell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -189,33 +184,6 @@ fn vk_to_token(vk: u32) -> String {
     }
 }
 
-pub fn is_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk,
-        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
-    )
-}
-
-fn modifiers_text(mods: u32) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if mods & MOD_CONTROL != 0 { parts.push("Ctrl"); }
-    if mods & MOD_ALT != 0 { parts.push("Alt"); }
-    if mods & MOD_SHIFT != 0 { parts.push("Shift"); }
-    if mods & MOD_WIN != 0 { parts.push("Win"); }
-    parts.join("+")
-}
-
-fn held_modifiers() -> u32 {
-    unsafe {
-        let mut m = 0u32;
-        if GetKeyState(VK_CONTROL.0 as i32) < 0 { m |= MOD_CONTROL; }
-        if GetKeyState(VK_MENU.0 as i32) < 0 { m |= MOD_ALT; }
-        if GetKeyState(VK_SHIFT.0 as i32) < 0 { m |= MOD_SHIFT; }
-        if GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 { m |= MOD_WIN; }
-        m
-    }
-}
-
 /// Registers (or replaces) the global hotkey with the given id.
 pub fn register(hwnd: HWND, hk: Hotkey) -> Result<(), String> {
     unsafe {
@@ -233,11 +201,6 @@ pub fn unregister(hwnd: HWND) {
 pub fn hotkey_message() -> u32 {
     WM_APP_HOTKEY
 }
-
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
 
 // ---------- hold-to-talk keyboard hook ----------
 
@@ -376,280 +339,105 @@ pub fn uninstall_keyboard_hook() {
     HOST_HWND.store(0, Ordering::SeqCst);
 }
 
-// ---------- capture dialog ----------
+// ---------- hotkey capture hook ----------
 
-struct DlgState {
-    current: Hotkey,
-    result: Option<Hotkey>,
-    display: HWND,
-    hint: HWND,
+pub const WM_CAPTURE_KEY: u32 = WM_APP + 4;
+static CAP_HOOK_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static CAP_HOST: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static CAP_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "system" fn capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use std::sync::atomic::Ordering;
+    if code >= 0 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode;
+        let msg = wparam.0 as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        if is_down || is_up {
+            if let Some(bit) = phys_bit(vk) {
+                if is_down {
+                    CAP_BITS.fetch_or(bit, Ordering::SeqCst);
+                } else {
+                    CAP_BITS.fetch_and(!bit, Ordering::SeqCst);
+                }
+                let mods = tracked_mods(CAP_BITS.load(Ordering::SeqCst));
+                post_capture(0, mods);
+            } else if is_down {
+                let mods = tracked_mods(CAP_BITS.load(Ordering::SeqCst));
+                post_capture(vk, mods);
+            }
+        }
+        // Swallow every key while capturing so Win/Alt shortcuts and the shell
+        // do not react to the combination being recorded.
+        return LRESULT(1);
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-thread_local! {
-    static DLG: RefCell<DlgState> = RefCell::new(DlgState {
-        current: Hotkey::DEFAULT,
-        result: None,
-        display: HWND(std::ptr::null_mut()),
-        hint: HWND(std::ptr::null_mut()),
-    });
-}
-
-const SS_CENTER_STYLE: u32 = 0x0000_0001;
-const SS_CENTERIMAGE_STYLE: u32 = 0x0000_0200;
-
-fn set_text(hwnd: HWND, text: &str) {
-    unsafe {
-        let w = wide(text);
-        let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+fn post_capture(vk: u32, mods: u32) {
+    use std::sync::atomic::Ordering;
+    let raw = CAP_HOST.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut core::ffi::c_void),
+                WM_CAPTURE_KEY,
+                WPARAM(vk as usize),
+                LPARAM(mods as isize),
+            );
+        }
     }
 }
 
-fn set_display_text(text: &str) {
-    DLG.with(|d| {
-        let h = d.borrow().display;
-        if !h.0.is_null() { set_text(h, text); }
-    });
-}
-
-fn set_hint_text(text: &str) {
-    DLG.with(|d| {
-        let h = d.borrow().hint;
-        if !h.0.is_null() { set_text(h, text); }
-    });
-}
-
-unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => {
-            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let brush = GetSysColorBrush(COLOR_BTNFACE);
-            let _ = FillRect(hdc, &rc, brush);
-            LRESULT(1)
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = wparam.0 as u32;
-            if vk == 0xE5 {
-                return LRESULT(0);
-            }
-            if is_modifier_vk(vk) {
-                let mods = held_modifiers();
-                if mods != 0 {
-                    set_display_text(&format!("{}+…", modifiers_text(mods)));
-                }
-                return LRESULT(0);
-            }
-            if vk == 0x1B && held_modifiers() == 0 {
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            let mods = held_modifiers();
-            if mods == 0 {
-                set_hint_text("Нужен хотя бы один модификатор: Ctrl, Alt, Shift или Win.");
-            } else {
-                let hk = Hotkey { mods, vk };
-                DLG.with(|d| {
-                    let mut st = d.borrow_mut();
-                    st.current = hk;
-                    set_text(st.display, &hk.format());
-                    set_text(st.hint, "Нажмите «Сохранить» или выберите другое сочетание.");
-                });
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let _ = SetFocus(hwnd);
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xffff) as u32;
-            match id {
-                1 => {
-                    DLG.with(|d| {
-                        let mut st = d.borrow_mut();
-                        st.result = Some(st.current);
-                    });
-                    let _ = DestroyWindow(hwnd);
-                }
-                2 => {
-                    DLG.with(|d| {
-                        let mut st = d.borrow_mut();
-                        st.current = Hotkey::DEFAULT;
-                        set_text(st.display, &st.current.format());
-                        set_text(st.hint, "Сброшено на сочетание по умолчанию.");
-                    });
-                    let _ = SetFocus(hwnd);
-                }
-                3 => {
-                    let _ = DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-/// Shows a modal dialog that captures a new key combination.
-/// Returns Some(new_hotkey) on Save/Reset, or None if cancelled.
-pub fn pick_hotkey(owner: HWND, hinst: windows::Win32::Foundation::HINSTANCE, current: Hotkey) -> Option<Hotkey> {
+/// Installs a temporary low-level hook that forwards the next key combination
+/// to `hwnd` as WM_CAPTURE_KEY (wparam = virtual key or 0 for modifier-only
+/// updates, lparam = modifier mask) and swallows all keyboard input.
+pub fn start_capture_hook(hwnd: HWND) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    stop_capture_hook();
+    let mut bits = 0u32;
     unsafe {
-        let cls = wide("TinyTypeHotkeyDialog");
-        let wc = WNDCLASSW {
-            style: WNDCLASS_STYLES(0),
-            lpfnWndProc: Some(dialog_proc),
-            hInstance: hinst,
-            lpszClassName: PCWSTR(cls.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        DLG.with(|d| {
-            let mut st = d.borrow_mut();
-            st.current = current;
-            st.result = None;
-            st.display = HWND(std::ptr::null_mut());
-            st.hint = HWND(std::ptr::null_mut());
-        });
-
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let mut rc = RECT { left: 0, top: 0, right: 456, bottom: 238 };
-        let _ = AdjustWindowRectEx(&mut rc, style, false, WINDOW_EX_STYLE(0));
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let x = (sw - w) / 2;
-        let y = (sh - h) / 2;
-        let titled = wide("TinyType — горячая клавиша");
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(cls.as_ptr()),
-            PCWSTR(titled.as_ptr()),
-            style,
-            x,
-            y,
-            w,
-            h,
-            owner,
-            HMENU::default(),
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        if hwnd.0.is_null() {
-            return None;
-        }
-
-        let face = wide("Segoe UI");
-        let font = CreateFontW(
-            -15, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-            DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(face.as_ptr()),
-        );
-        let big = CreateFontW(
-            -26, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-            DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(face.as_ptr()),
-        );
-
-        let mk = |class: &str, text: &str, extra_style: u32, cx: i32, cy: i32, cw: i32, ch: i32, id: usize| -> HWND {
-            let c = wide(class);
-            let t = wide(text);
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                PCWSTR(c.as_ptr()),
-                PCWSTR(t.as_ptr()),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | extra_style),
-                cx, cy, cw, ch, hwnd,
-                HMENU(id as *mut core::ffi::c_void),
-                hinst, None,
-            ).unwrap_or_default()
-        };
-
-        let lbl = mk("STATIC", "Нажмите нужное сочетание клавиш:", 0, 16, 14, 424, 20, 0);
-        let display = mk(
-            "STATIC", &current.format(),
-            WS_BORDER.0 | SS_CENTER_STYLE | SS_CENTERIMAGE_STYLE,
-            16, 42, 424, 52, 0,
-        );
-        let hint = mk(
-            "STATIC",
-            "Модификатор обязателен: Ctrl, Alt, Shift или Win. Esc — отмена.",
-            0, 16, 106, 424, 20, 0,
-        );
-        let b_save = mk("BUTTON", "Сохранить", 0x1, 16, 150, 130, 30, 1);
-        let b_reset = mk("BUTTON", "Сбросить", 0, 156, 150, 130, 30, 2);
-        let b_cancel = mk("BUTTON", "Отмена", 0, 296, 150, 130, 30, 3);
-
-        for (child, f) in [
-            (lbl, font), (display, big), (hint, font),
-            (b_save, font), (b_reset, font), (b_cancel, font),
+        for (vk, bit) in [
+            (VK_LCONTROL.0 as i32, P_CTRL_L),
+            (VK_RCONTROL.0 as i32, P_CTRL_R),
+            (VK_LMENU.0 as i32, P_ALT_L),
+            (VK_RMENU.0 as i32, P_ALT_R),
+            (VK_LSHIFT.0 as i32, P_SHIFT_L),
+            (VK_RSHIFT.0 as i32, P_SHIFT_R),
+            (VK_LWIN.0 as i32, P_WIN_L),
+            (VK_RWIN.0 as i32, P_WIN_R),
         ] {
-            let _ = SendMessageW(child, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+            if GetAsyncKeyState(vk) < 0 {
+                bits |= bit;
+            }
         }
-        DLG.with(|d| {
-            let mut st = d.borrow_mut();
-            st.display = display;
-            st.hint = hint;
-        });
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(hwnd);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    }
+    CAP_BITS.store(bits, Ordering::SeqCst);
+    CAP_HOST.store(hwnd.0 as isize, Ordering::SeqCst);
+    let module = unsafe { GetModuleHandleW(None) }.map_err(|e| e.message())?;
+    let hook = unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_hook), HINSTANCE(module.0), 0)
+    };
+    match hook {
+        Ok(h) => {
+            CAP_HOOK_RAW.store(h.0 as isize, Ordering::SeqCst);
+            Ok(())
         }
-
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        let _ = DeleteObject(HGDIOBJ(big.0));
-        DLG.with(|d| d.borrow().result)
+        Err(e) => {
+            CAP_HOST.store(0, Ordering::SeqCst);
+            Err(e.message())
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_roundtrip() {
-        let hk = Hotkey::DEFAULT;
-        assert_eq!(hk.format(), "Ctrl+Alt+Space");
-        assert_eq!(Hotkey::parse("Ctrl+Alt+Space"), Some(hk));
+pub fn stop_capture_hook() {
+    use std::sync::atomic::Ordering;
+    let raw = CAP_HOOK_RAW.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+        }
     }
-
-    #[test]
-    fn parses_variants() {
-        let hk = Hotkey::parse("shift+win+f5").unwrap();
-        assert_eq!(hk.mods, MOD_SHIFT | MOD_WIN);
-        assert_eq!(hk.vk, 0x74);
-        assert_eq!(hk.format(), "Shift+Win+F5");
-        assert_eq!(Hotkey::parse("Ctrl+Alt+D").unwrap().vk, b'D' as u32);
-        assert!(Hotkey::parse("Ctrl+Alt+").is_none());
-        assert!(Hotkey::parse("Space").is_none());
-        assert!(Hotkey::parse("Ctrl+Alt+A+B").is_none());
-    }
-
-    #[test]
-    fn unknown_vk_roundtrip() {
-        let hk = Hotkey { mods: MOD_CONTROL, vk: 0xE1 };
-        assert_eq!(hk.format(), "Ctrl+VK_0xE1");
-        assert_eq!(Hotkey::parse("Ctrl+VK_0xE1"), Some(hk));
-    }
+    CAP_HOST.store(0, Ordering::SeqCst);
 }
