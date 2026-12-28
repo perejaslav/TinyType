@@ -10,6 +10,9 @@ pub struct Config {
     pub paste: bool,
     #[serde(default = "default_true")]
     pub play_beeps: bool,
+    /// Add a trailing space after the inserted dictation text.
+    #[serde(default = "default_true")]
+    pub trailing_space: bool,
     #[serde(default)]
     pub custom_words: Vec<String>,
     /// Global hotkey in readable form, e.g. "Ctrl+Alt+Space".
@@ -38,6 +41,7 @@ impl Default for Config {
             language: default_language(),
             paste: true,
             play_beeps: true,
+            trailing_space: true,
             custom_words: Vec::new(),
             hotkey: default_hotkey(),
             mode: default_mode(),
@@ -68,10 +72,10 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let dir = app_dir();
         std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Не удалось создать папку {}: {e}", dir.display()))?;
+            .map_err(|e| format!("Не удалось создать папку программы: {e}"))?;
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let path = dir.join("config.json");
         std::fs::write(&path, s)
-            .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+            .map_err(|e| format!("Не удалось сохранить config.json: {e}"))
     }
 }

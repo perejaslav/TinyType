@@ -3,9 +3,12 @@
 // CLI modes explicitly attach to the parent console.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod config;
 mod hotkey;
 mod resample;
+mod settings;
+mod text;
 
 use config::{models_dir, normalize_mode, Config};
 use hotkey::Hotkey;
@@ -23,11 +26,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -191,6 +191,7 @@ fn transcribe_pcm(models: &Models, lid: Option<&tinyasr::lid::Model>, pcm: &[f32
 }
 
 fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Config) {
+    clipboard::init_thread();
     let dir = models_dir();
     set_phase(&shared, Phase::Loading);
     {
@@ -216,6 +217,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
     let mut words = cfg.custom_words.clone();
     let mut paste = cfg.paste;
     let mut beeps = cfg.play_beeps;
+    let mut trailing_space = cfg.trailing_space;
 
     let worker_threads = thread_count(cfg.threads);
     let load_models = |models: &mut Option<Models>, lid: &mut Option<tinyasr::lid::Model>| -> Result<(), String> {
@@ -243,6 +245,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                 words = c.custom_words.clone();
                 paste = c.paste;
                 beeps = c.play_beeps;
+                trailing_space = c.trailing_space;
                 let mut st = shared.lock().unwrap();
                 st.language = l;
                 st.hold_mode = normalize_mode(&c.mode) == "hold";
@@ -282,7 +285,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                         Ok(Cmd::Stop) => { break; }
                         Ok(Cmd::Start) => { /* ignore double start */ }
                         Ok(Cmd::SetLanguage(l, c)) => {
-                            lang = l.clone(); words = c.custom_words.clone(); paste = c.paste; beeps = c.play_beeps;
+                            lang = l.clone(); words = c.custom_words.clone(); paste = c.paste; beeps = c.play_beeps; trailing_space = c.trailing_space;
                             let mut st = shared.lock().unwrap();
                             st.language = l;
                             st.hold_mode = normalize_mode(&c.mode) == "hold";
@@ -314,7 +317,8 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                     Ok((text, used_lang)) => {
                         let shown = text.trim().to_string();
                         if !shown.is_empty() && paste {
-                            if let Err(e) = paste_text(&shown) {
+                            let to_insert = text::for_insertion(&shown, trailing_space);
+                            if let Err(e) = clipboard::insert_text(&to_insert) {
                                 set_error(&shared, format!("Вставка: {e}"));
                                 continue;
                             }
@@ -329,6 +333,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
             }
         }
     }
+    clipboard::shutdown_thread();
 }
 
 fn start_capture(samples: Arc<Mutex<Vec<f32>>>, err_slot: Arc<Mutex<Option<String>>>, sr_holder: Arc<Mutex<u32>>) -> Result<cpal::Stream, String> {
@@ -380,56 +385,6 @@ fn start_capture(samples: Arc<Mutex<Vec<f32>>>, err_slot: Arc<Mutex<Option<Strin
     let stream = stream_res.map_err(|e| format!("{e}"))?;
     stream.play().map_err(|e| format!("{e}"))?;
     Ok(stream)
-}
-
-// ---------- paste ----------
-
-fn clipboard_set(text: &str) -> Result<(), String> {
-    unsafe {
-        if OpenClipboard(HWND::default()).is_err() { return Err("буфер обмена занят".into()); }
-        let _ = EmptyClipboard();
-        let w = wide(text);
-        let bytes = w.len() * std::mem::size_of::<u16>();
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| e.to_string())?;
-        let p = GlobalLock(h) as *mut u16;
-        if p.is_null() { return Err("GlobalLock failed".into()); }
-        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-        let _ = GlobalUnlock(h);
-        if SetClipboardData(13u32, windows::Win32::Foundation::HANDLE(h.0)).is_err() {
-            let _ = CloseClipboard();
-            return Err("SetClipboardData failed".into());
-        }
-        let _ = CloseClipboard();
-    }
-    Ok(())
-}
-
-fn send_ctrl_v() {
-    unsafe {
-        let send = |vk: VIRTUAL_KEY, up: bool| {
-            let mut inp: INPUT = std::mem::zeroed();
-            inp.r#type = INPUT_KEYBOARD;
-            inp.Anonymous.ki = KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
-                time: 0,
-                dwExtraInfo: 0,
-            };
-            let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-        };
-        send(VK_CONTROL, false);
-        send(VK_V, false);
-        send(VK_V, true);
-        send(VK_CONTROL, true);
-    }
-}
-
-fn paste_text(text: &str) -> Result<(), String> {
-    clipboard_set(text)?;
-    thread::sleep(Duration::from_millis(60));
-    send_ctrl_v();
-    Ok(())
 }
 
 // ---------- overlay ----------
@@ -588,16 +543,6 @@ fn send_toggle() {
     }
 }
 
-fn set_language(lang: &str) {
-    let a = app();
-    let mut cfg = a.config.lock().unwrap();
-    cfg.language = lang.to_string();
-    if let Err(e) = cfg.save() {
-        set_error(&state(), format!("Настройки: {e}"));
-    }
-    let _ = a.tx.send(Cmd::SetLanguage(cfg.language.clone(), cfg.clone()));
-}
-
 /// Resource id used by tauri-winres' set_icon() (integer 32512).
 const IDI_APP_ICON: u16 = 32512;
 
@@ -686,112 +631,97 @@ fn update_tray_tooltip(hwnd: HWND, hinst: HINSTANCE) {
     }
 }
 
-fn edit_hotkey(hwnd: HWND) {
-    let hinst = HINSTANCE(app().hinst as *mut core::ffi::c_void);
-    let old = current_hotkey();
-    let mode = current_mode();
-    // Temporarily release the current hotkey/hook so the dialog can capture it too.
-    disarm_hotkey(hwnd);
-    let picked = hotkey::pick_hotkey(hwnd, hinst, old);
-    match picked {
-        None => {
-            if let Err(e) = arm_hotkey(hwnd, old, mode) {
-                show_warning(hwnd, &format!("Не удалось вернуть горячую клавишу {}: {e}", old.format()));
-            }
-        }
-        Some(new) => {
-            if let Err(e) = arm_hotkey(hwnd, new, mode) {
-                let restored = arm_hotkey(hwnd, old, mode);
-                let msg = if restored.is_ok() {
-                    format!("Не удалось назначить {}: {e}\nВозможно, сочетание уже занято другой программой.\nОставлено прежнее: {}.", new.format(), old.format())
-                } else {
-                    format!("Не удалось назначить {}: {e}\nИ не удалось вернуть прежнее сочетание {}.", new.format(), old.format())
-                };
-                show_warning(hwnd, &msg);
-            } else {
-                {
-                    let a = app();
-                    let mut cfg = a.config.lock().unwrap();
-                    cfg.hotkey = new.format();
-                    if let Err(e) = cfg.save() {
-                        show_warning(hwnd, &format!("Горячая клавиша изменена на {}, но сохранить настройки не удалось: {e}", new.format()));
-                    }
-                }
-                update_tray_tooltip(hwnd, hinst);
-            }
-        }
-    }
-}
+static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 
-fn set_mode(hwnd: HWND, mode: &str) {
-    let new_mode = normalize_mode(mode);
-    let old_mode = current_mode();
-    if old_mode == new_mode {
+fn edit_settings(hwnd: HWND) {
+    if SETTINGS_OPEN.swap(true, Ordering::SeqCst) {
+        settings::activate();
         return;
     }
-    let hk = current_hotkey();
-    {
-        let a = app();
-        let mut cfg = a.config.lock().unwrap();
-        cfg.mode = new_mode.to_string();
-        if let Err(e) = cfg.save() {
-            set_error(&state(), format!("Настройки: {e}"));
-        }
+    let hinst = HINSTANCE(app().hinst as *mut core::ffi::c_void);
+    // Finish an active recording before suspending the hotkey for the window.
+    if state().lock().unwrap().phase == Phase::Listening {
+        let _ = app().tx.send(Cmd::Stop);
     }
-    if let Err(e) = arm_hotkey(hwnd, hk, new_mode) {
-        let label = if new_mode == "hold" { "по удержанию" } else { "по нажатию" };
-        let msg = format!("Не удалось включить режим «{label}»: {e}");
-        {
-            let a = app();
-            let mut cfg = a.config.lock().unwrap();
-            cfg.mode = old_mode.to_string();
-            let _ = cfg.save();
-        }
-        if let Err(e2) = arm_hotkey(hwnd, hk, old_mode) {
-            show_warning(hwnd, &format!("{msg}\nИ вернуть прежний режим не удалось: {e2}"));
-        } else {
-            show_warning(hwnd, &msg);
-        }
-    } else {
+    disarm_hotkey(hwnd);
+
+    let (old_hk, old_mode, old_lang, old_trailing_space) = {
         let a = app();
-        let cfg_for_worker = {
-            let c = a.config.lock().unwrap();
-            (c.language.clone(), c.clone())
+        let cfg = a.config.lock().unwrap();
+        (
+            Hotkey::parse(&cfg.hotkey).unwrap_or(Hotkey::DEFAULT),
+            normalize_mode(&cfg.mode).to_string(),
+            cfg.language.clone(),
+            cfg.trailing_space,
+        )
+    };
+    let initial = settings::Draft {
+        hotkey: old_hk,
+        mode: old_mode.clone(),
+        language: old_lang.clone(),
+        trailing_space: old_trailing_space,
+    };
+
+    let apply_hwnd = hwnd;
+    let apply_hinst = hinst;
+    let result = settings::show(hwnd, hinst, initial, move |draft| {
+        let new_hk = draft.hotkey;
+        let new_mode = normalize_mode(&draft.mode).to_string();
+        let new_lang = match draft.language.as_str() {
+            "ru" | "en" | "uk" | "auto" => draft.language.as_str(),
+            _ => "ru",
         };
-        let _ = a.tx.send(Cmd::SetLanguage(cfg_for_worker.0, cfg_for_worker.1));
-        let hinst = HINSTANCE(a.hinst as *mut core::ffi::c_void);
-        update_tray_tooltip(hwnd, hinst);
+        if let Err(e) = arm_hotkey(apply_hwnd, new_hk, &new_mode) {
+            return Err(format!(
+                "Не удалось назначить {}: {e}. Возможно, сочетание уже занято другой программой.",
+                new_hk.format()
+            ));
+        }
+        let a = app();
+        let mut cfg = a.config.lock().unwrap().clone();
+        cfg.hotkey = new_hk.format();
+        cfg.mode = new_mode;
+        cfg.language = new_lang.to_string();
+        cfg.trailing_space = draft.trailing_space;
+        if let Err(e) = cfg.save() {
+            disarm_hotkey(apply_hwnd);
+            return Err(format!("Не удалось сохранить настройки: {e}"));
+        }
+        *a.config.lock().unwrap() = cfg.clone();
+        let _ = a.tx.send(Cmd::SetLanguage(cfg.language.clone(), cfg));
+        update_tray_tooltip(apply_hwnd, apply_hinst);
+        Ok(())
+    });
+
+    SETTINGS_OPEN.store(false, Ordering::SeqCst);
+    if result.is_none() && unsafe { IsWindow(hwnd) }.as_bool() {
+        let (hk, mode) = {
+            let a = app();
+            let cfg = a.config.lock().unwrap();
+            (
+                Hotkey::parse(&cfg.hotkey).unwrap_or(Hotkey::DEFAULT),
+                normalize_mode(&cfg.mode).to_string(),
+            )
+        };
+        if let Err(e) = arm_hotkey(hwnd, hk, &mode) {
+            show_warning(
+                hwnd,
+                &format!("Не удалось вернуть горячую клавишу {}: {e}", hk.format()),
+            );
+        }
     }
+    let _ = (old_hk, old_mode, old_lang);
 }
 
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
-        let a = app();
-        let (lang, mode) = {
-            let c = a.config.lock().unwrap();
-            (c.language.clone(), normalize_mode(&c.mode))
-        };
         let listening = state().lock().unwrap().phase == Phase::Listening;
         let hmenu = match CreatePopupMenu() { Ok(h) => h, Err(_) => return };
         let toggle = wide(if listening { "Остановить диктовку" } else { "Начать диктовку" });
         let _ = AppendMenuW(hmenu, MF_STRING, 100, PCWSTR(toggle.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let header = wide("Язык распознавания");
-        let _ = AppendMenuW(hmenu, MF_STRING | MF_DISABLED, 0, PCWSTR(header.as_ptr()));
-        for (id, code, label) in [(201u32, "ru", "Русский"), (202, "en", "English"), (203, "uk", "Українська"), (204, "auto", "Авто (ru/en/uk)")] {
-            let l = wide(label);
-            let flags = MF_STRING | if lang == code { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(l.as_ptr()));
-        }
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        for (id, code, label) in [(501u32, "toggle", "Режим: по нажатию"), (502, "hold", "Режим: по удержанию")] {
-            let l = wide(label);
-            let flags = MF_STRING | if mode == code { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(hmenu, flags, id as usize, PCWSTR(l.as_ptr()));
-        }
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let hk_item = wide(&format!("Горячая клавиша: {}…", current_hotkey().format()));
-        let _ = AppendMenuW(hmenu, MF_STRING, 400, PCWSTR(hk_item.as_ptr()));
+        let settings_item = wide("Настройки…");
+        let _ = AppendMenuW(hmenu, MF_STRING, 400, PCWSTR(settings_item.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let quit = wide("Выход");
         let _ = AppendMenuW(hmenu, MF_STRING, 300, PCWSTR(quit.as_ptr()));
@@ -803,14 +733,8 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(hmenu);
         match cmd as u32 {
             100 => send_toggle(),
-            201 => set_language("ru"),
-            202 => set_language("en"),
-            203 => set_language("uk"),
-            204 => set_language("auto"),
-            501 => set_mode(hwnd, "toggle"),
-            502 => set_mode(hwnd, "hold"),
             300 => { let _ = DestroyWindow(hwnd); }
-            400 => edit_hotkey(hwnd),
+            400 => edit_settings(hwnd),
             _ => {}
         }
     }
@@ -837,6 +761,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_TRAY => {
+            if SETTINGS_OPEN.load(Ordering::SeqCst) {
+                settings::activate();
+                return LRESULT(0);
+            }
             let ev = lparam.0 as u32 & 0xffff;
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => send_toggle(),
@@ -853,14 +781,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let id = (wparam.0 & 0xffff) as u32;
             match id {
                 100 => send_toggle(),
-                201 => set_language("ru"),
-                202 => set_language("en"),
-                203 => set_language("uk"),
-                204 => set_language("auto"),
-                501 => set_mode(hwnd, "toggle"),
-                502 => set_mode(hwnd, "hold"),
                 300 => { let _ = DestroyWindow(hwnd); }
-                400 => edit_hotkey(hwnd),
+                400 => edit_settings(hwnd),
                 _ => {}
             }
             LRESULT(0)
