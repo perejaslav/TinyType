@@ -10,6 +10,9 @@ pub struct Config {
     pub paste: bool,
     #[serde(default = "default_true")]
     pub play_beeps: bool,
+    /// Add a trailing space after the inserted dictation text.
+    #[serde(default = "default_true")]
+    pub trailing_space: bool,
     #[serde(default)]
     pub custom_words: Vec<String>,
     /// Global hotkey in readable form, e.g. "Ctrl+Alt+Space".
@@ -38,6 +41,7 @@ impl Default for Config {
             language: default_language(),
             paste: true,
             play_beeps: true,
+            trailing_space: true,
             custom_words: Vec::new(),
             hotkey: default_hotkey(),
             mode: default_mode(),

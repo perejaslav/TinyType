@@ -8,6 +8,7 @@ mod config;
 mod hotkey;
 mod resample;
 mod settings;
+mod text;
 
 use config::{models_dir, normalize_mode, Config};
 use hotkey::Hotkey;
@@ -216,6 +217,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
     let mut words = cfg.custom_words.clone();
     let mut paste = cfg.paste;
     let mut beeps = cfg.play_beeps;
+    let mut trailing_space = cfg.trailing_space;
 
     let worker_threads = thread_count(cfg.threads);
     let load_models = |models: &mut Option<Models>, lid: &mut Option<tinyasr::lid::Model>| -> Result<(), String> {
@@ -243,6 +245,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                 words = c.custom_words.clone();
                 paste = c.paste;
                 beeps = c.play_beeps;
+                trailing_space = c.trailing_space;
                 let mut st = shared.lock().unwrap();
                 st.language = l;
                 st.hold_mode = normalize_mode(&c.mode) == "hold";
@@ -282,7 +285,7 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                         Ok(Cmd::Stop) => { break; }
                         Ok(Cmd::Start) => { /* ignore double start */ }
                         Ok(Cmd::SetLanguage(l, c)) => {
-                            lang = l.clone(); words = c.custom_words.clone(); paste = c.paste; beeps = c.play_beeps;
+                            lang = l.clone(); words = c.custom_words.clone(); paste = c.paste; beeps = c.play_beeps; trailing_space = c.trailing_space;
                             let mut st = shared.lock().unwrap();
                             st.language = l;
                             st.hold_mode = normalize_mode(&c.mode) == "hold";
@@ -314,7 +317,8 @@ fn worker_main(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<SharedState>>, cfg: Co
                     Ok((text, used_lang)) => {
                         let shown = text.trim().to_string();
                         if !shown.is_empty() && paste {
-                            if let Err(e) = clipboard::insert_text(&shown) {
+                            let to_insert = text::for_insertion(&shown, trailing_space);
+                            if let Err(e) = clipboard::insert_text(&to_insert) {
                                 set_error(&shared, format!("Вставка: {e}"));
                                 continue;
                             }
@@ -641,19 +645,21 @@ fn edit_settings(hwnd: HWND) {
     }
     disarm_hotkey(hwnd);
 
-    let (old_hk, old_mode, old_lang) = {
+    let (old_hk, old_mode, old_lang, old_trailing_space) = {
         let a = app();
         let cfg = a.config.lock().unwrap();
         (
             Hotkey::parse(&cfg.hotkey).unwrap_or(Hotkey::DEFAULT),
             normalize_mode(&cfg.mode).to_string(),
             cfg.language.clone(),
+            cfg.trailing_space,
         )
     };
     let initial = settings::Draft {
         hotkey: old_hk,
         mode: old_mode.clone(),
         language: old_lang.clone(),
+        trailing_space: old_trailing_space,
     };
 
     let apply_hwnd = hwnd;
@@ -676,6 +682,7 @@ fn edit_settings(hwnd: HWND) {
         cfg.hotkey = new_hk.format();
         cfg.mode = new_mode;
         cfg.language = new_lang.to_string();
+        cfg.trailing_space = draft.trailing_space;
         if let Err(e) = cfg.save() {
             disarm_hotkey(apply_hwnd);
             return Err(format!("Не удалось сохранить настройки: {e}"));

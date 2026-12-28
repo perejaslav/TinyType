@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIN_W: f32 = 560.0;
-const WIN_H: f32 = 560.0;
+const WIN_H: f32 = 620.0;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Draft of all settings edited in the window.
@@ -30,6 +30,7 @@ pub struct Draft {
     pub hotkey: Hotkey,
     pub mode: String,
     pub language: String,
+    pub trailing_space: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,12 +43,13 @@ enum Id {
     LangEn,
     LangUk,
     LangAuto,
+    Space,
     Reset,
     Cancel,
     Save,
 }
 
-const FOCUS_ORDER: [Id; 10] = [
+const FOCUS_ORDER: [Id; 11] = [
     Id::Capture,
     Id::ModeToggle,
     Id::ModeHold,
@@ -55,6 +57,7 @@ const FOCUS_ORDER: [Id; 10] = [
     Id::LangEn,
     Id::LangUk,
     Id::LangAuto,
+    Id::Space,
     Id::Reset,
     Id::Cancel,
     Id::Save,
@@ -74,8 +77,9 @@ fn rect_of(id: Id) -> D2D_RECT_F {
         Id::LangEn => d2rect(165.0, 396.0, 113.0, 44.0),
         Id::LangUk => d2rect(282.0, 396.0, 113.0, 44.0),
         Id::LangAuto => d2rect(399.0, 396.0, 113.0, 44.0),
-        Id::Cancel => d2rect(286.0, 500.0, 104.0, 38.0),
-        Id::Save => d2rect(400.0, 500.0, 132.0, 38.0),
+        Id::Space => d2rect(48.0, 492.0, 464.0, 44.0),
+        Id::Cancel => d2rect(286.0, 564.0, 104.0, 38.0),
+        Id::Save => d2rect(400.0, 564.0, 132.0, 38.0),
         Id::None => D2D_RECT_F::default(),
     }
 }
@@ -87,7 +91,7 @@ fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 fn hit_test(x: f32, y: f32) -> Id {
     for id in [
         Id::Capture, Id::ModeToggle, Id::ModeHold, Id::Reset,
-        Id::LangRu, Id::LangEn, Id::LangUk, Id::LangAuto,
+        Id::LangRu, Id::LangEn, Id::LangUk, Id::LangAuto, Id::Space,
         Id::Cancel, Id::Save,
     ] {
         if contains(&rect_of(id), x, y) {
@@ -674,8 +678,42 @@ fn draw(rt: &ID2D1HwndRenderTarget, dwrite: &IDWriteFactory, th: &Theme, st: &St
             }
         }
 
+        // Card: trailing space
+        let c3 = d2rect(28.0, 482.0, 504.0, 66.0);
+        fill_round(rt, c3, 9.0, th.card);
+        stroke_round(rt, c3, 9.0, th.card_border, 1.0);
+        let space_row = rect_of(Id::Space);
+        let space_hovered = st.hover == Id::Space;
+        if space_hovered || st.focus == Id::Space {
+            fill_round(rt, space_row, 8.0,
+                if space_hovered { th.control_hover } else { th.control });
+        }
+        draw_text(rt, dwrite, "Пробел в конце фразы", d2rect(48.0, 492.0, 340.0, 22.0), 14.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, th.text, body, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
+        draw_text(rt, dwrite, "Чтобы следующие фразы не сливались", d2rect(48.0, 513.0, 360.0, 18.0), 11.5,
+            DWRITE_FONT_WEIGHT_NORMAL, th.secondary, body, DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
+        let track = d2rect(468.0, 502.0, 44.0, 24.0);
+        let space_on = st.draft.trailing_space;
+        let track_color = if space_on {
+            if space_hovered { th.accent_hover } else { th.accent }
+        } else {
+            th.control
+        };
+        fill_round(rt, track, 12.0, track_color);
+        if !space_on {
+            stroke_round(rt, track, 12.0, th.control_border, 1.0);
+        }
+        let knob_x = if space_on { 500.0 } else { 480.0 };
+        fill_circle(rt, knob_x, 514.0, 9.0,
+            if space_on { th.on_accent } else { th.text });
+        if st.focus == Id::Space {
+            focus_ring(rt, th, space_row, 8.0, false);
+        }
+
         // Footer
-        draw_text(rt, dwrite, &format!("Версия {VERSION}"), d2rect(28.0, 510.0, 220.0, 20.0), 12.0,
+        draw_text(rt, dwrite, &format!("Версия {VERSION}"), d2rect(28.0, 574.0, 220.0, 20.0), 12.0,
             DWRITE_FONT_WEIGHT_NORMAL, th.secondary, body, DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP);
 
@@ -814,6 +852,13 @@ impl Ctx {
                         self.state.clear_messages();
                     }
                 }
+                invalidate(hwnd);
+            }
+            Id::Space => {
+                self.state.focus = Id::Space;
+                self.state.draft.trailing_space = !self.state.draft.trailing_space;
+                let _ = self.cancel_capture(false);
+                self.state.clear_messages();
                 invalidate(hwnd);
             }
             Id::Reset => {
@@ -1240,7 +1285,8 @@ mod tests {
         assert_eq!(hit_test(50.0, 140.0), Id::Capture);
         assert_eq!(hit_test(300.0, 250.0), Id::ModeHold);
         assert_eq!(hit_test(60.0, 400.0), Id::LangRu);
-        assert_eq!(hit_test(450.0, 520.0), Id::Save);
+        assert_eq!(hit_test(470.0, 514.0), Id::Space);
+        assert_eq!(hit_test(450.0, 580.0), Id::Save);
         assert_eq!(hit_test(10.0, 10.0), Id::None);
     }
 

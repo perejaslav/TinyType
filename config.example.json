@@ -2,6 +2,7 @@
   "language": "ru",
   "paste": true,
   "play_beeps": true,
+  "trailing_space": true,
   "custom_words": [],
   "hotkey": "Ctrl+Alt+Space",
   "mode": "toggle",

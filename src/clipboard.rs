@@ -485,7 +485,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let worker = thread::spawn(move || {
                 init_thread();
-                let r = insert_text("Привет, TinyType!");
+                let r = insert_text("Привет, TinyType! ");
                 shutdown_thread();
                 tx.send(r).unwrap();
             });
@@ -504,7 +504,7 @@ mod tests {
             let mut buf = [0u16; 128];
             let n = GetWindowTextW(edit, &mut buf) as usize;
             let inserted = String::from_utf16_lossy(&buf[..n]);
-            assert_eq!(inserted, "Привет, TinyType!");
+            assert_eq!(inserted, "Привет, TinyType! ");
             assert_eq!(clipboard_text().as_deref(), Some("OLD-SECRET"));
 
             let _ = DestroyWindow(edit);
